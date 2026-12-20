@@ -1,0 +1,106 @@
+
+name: Build Xcrate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xcrate-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Xcrate (Paper 1.21.11 / Java 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.10.2'
+          cache-provider: basic
+
+      - name: Verify Java, Gradle, and project layout
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -version
+          gradle --version
+
+          required_files=(
+            "build.gradle.kts"
+            "settings.gradle.kts"
+            "src/main/java/dev/xcrate/XcratePlugin.java"
+            "src/main/java/dev/xcrate/RewardOdds.java"
+            "src/main/resources/plugin.yml"
+            "src/main/resources/config.yml"
+            "src/test/java/dev/xcrate/RewardOddsSelfTest.java"
+          )
+
+          for file in "${required_files[@]}"; do
+            if [[ ! -f "$file" ]]; then
+              echo "ERROR: Required Xcrate project file is missing: $file" >&2
+              exit 1
+            fi
+          done
+
+          grep -Fq 'JavaLanguageVersion.of(21)' build.gradle.kts
+          grep -Fq 'paper-api:1.21.11-R0.1-SNAPSHOT' build.gradle.kts
+          grep -Fq 'tasks.register<JavaExec>("verifyOdds")' build.gradle.kts
+          grep -Fq 'mainClass.set("dev.xcrate.RewardOddsSelfTest")' build.gradle.kts
+          grep -Fq 'dependsOn("verifyOdds")' build.gradle.kts
+          grep -Fq "api-version: '1.21.11'" src/main/resources/plugin.yml
+          grep -Fq 'main: dev.xcrate.XcratePlugin' src/main/resources/plugin.yml
+
+          echo "Xcrate source layout and build declarations are valid."
+
+      - name: Build and run verification
+        run: gradle --no-daemon clean build --stacktrace
+
+      - name: Verify generated Paper plugin JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          JAR_FILE="build/libs/Xcrate-0.2.1.jar"
+          if [[ ! -s "$JAR_FILE" ]]; then
+            echo "ERROR: Expected plugin JAR was not created: $JAR_FILE" >&2
+            exit 1
+          fi
+
+          jar tf "$JAR_FILE" > jar-contents.txt
+          grep -Fxq 'dev/xcrate/XcratePlugin.class' jar-contents.txt
+          grep -Fxq 'dev/xcrate/RewardOdds.class' jar-contents.txt
+          grep -Fxq 'plugin.yml' jar-contents.txt
+          grep -Fxq 'config.yml' jar-contents.txt
+
+          # Java 21 bytecode has class-file major version 65.
+          javap -verbose -classpath "$JAR_FILE" dev.xcrate.XcratePlugin > XcratePlugin.javap.txt
+          grep -Fq 'major version: 65' XcratePlugin.javap.txt
+
+          echo "Verified JAR: $JAR_FILE"
+          ls -lh "$JAR_FILE"
+
+      - name: Upload plugin JAR
+        uses: actions/upload-artifact@v7
+        with:
+          name: Xcrate-Paper-1.21.11
+          path: build/libs/Xcrate-0.2.1.jar
+          if-no-files-found: error
+          retention-days: 14
